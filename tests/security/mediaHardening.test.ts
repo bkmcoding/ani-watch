@@ -8,6 +8,11 @@ import {
   StreamResponseTooLargeError,
 } from '../../src/lib/mediaProxyCore';
 
+// Keep proxy tests offline: every test hostname resolves to a public address.
+vi.mock('../../src/lib/hostResolver', () => ({
+  resolveHostAddresses: vi.fn(async () => ['93.184.216.34']),
+}));
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();

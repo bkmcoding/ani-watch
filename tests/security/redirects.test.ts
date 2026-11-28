@@ -2,6 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import app from '../../src/app';
 import { fetchStreamWithRedirects, StreamUrlError } from '../../src/lib/mediaProxyCore';
 
+// The proxy checks DNS answers; keep these tests offline. Only the internal
+// fixture resolves to a private address.
+vi.mock('../../src/lib/hostResolver', () => ({
+  resolveHostAddresses: vi.fn(async (hostname: string) =>
+    hostname === 'internal.example.com' ? ['10.0.0.5'] : ['93.184.216.34']
+  ),
+}));
+
 function redirectTo(location: string, status = 302): Response {
   return new Response(null, { status, headers: { location } });
 }
@@ -87,6 +95,18 @@ describe('Proxy redirect re-validation (SSRF)', () => {
   it('blocks SSRF redirects through the HLS proxy', async () => {
     delete process.env.MEDIA_PROXY_SECRET;
     const calls = stubFetch(() => redirectTo('https://[::ffff:a9fe:a9fe]/latest/meta-data/'));
+
+    const res = await app.request(
+      '/api/v2/hianime/hls?url=' + encodeURIComponent('https://cdn.example.com/master.m3u8')
+    );
+
+    expect(res.status).toBe(502);
+    expect(calls).toEqual(['https://cdn.example.com/master.m3u8']);
+  });
+
+  it('blocks a redirect whose hostname resolves to a private address', async () => {
+    delete process.env.MEDIA_PROXY_SECRET;
+    const calls = stubFetch(() => redirectTo('https://internal.example.com/private.m3u8'));
 
     const res = await app.request(
       '/api/v2/hianime/hls?url=' + encodeURIComponent('https://cdn.example.com/master.m3u8')

@@ -1,7 +1,7 @@
 import { Context } from 'hono';
 import { validationError } from '../../lib/errors';
 import {
-  assertAllowedStreamUrl,
+  assertAllowedStreamUrlResolved,
   fetchStreamWithRedirects,
   HLS_UPSTREAM_TIMEOUT_MS,
   MAX_HLS_SEGMENT_BYTES,
@@ -15,6 +15,7 @@ import {
   StreamUrlError,
   stripPngWrapper,
 } from '../../lib/mediaProxyCore';
+import { resolveHostAddresses } from '../../lib/hostResolver';
 import {
   hlsProxyBase,
   mediaProxyAuthOk,
@@ -39,6 +40,10 @@ interface PlaylistResult {
 
 const inFlightPlaylists = new Map<string, Promise<PlaylistResult>>();
 
+/** Stream guard that also rejects hostnames resolving to private addresses. */
+const validateStreamTarget = (rawUrl: string) =>
+  assertAllowedStreamUrlResolved(rawUrl, resolveHostAddresses);
+
 /** Map a capped-body read failure to a gateway error. */
 function readFailure(c: Context, error: unknown): Response {
   if (error instanceof StreamResponseTooLargeError) {
@@ -49,7 +54,8 @@ function readFailure(c: Context, error: unknown): Response {
 
 export async function fetchPlaylistCoalesced(
   url: string,
-  headers: Record<string, string>
+  headers: Record<string, string>,
+  validate?: (rawUrl: string) => URL | Promise<URL>
 ): Promise<PlaylistResult> {
   const existing = inFlightPlaylists.get(url);
   if (existing) return existing;
@@ -60,7 +66,7 @@ export async function fetchPlaylistCoalesced(
       const upstream = await fetchStreamWithRedirects(
         url,
         { headers },
-        { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS }
+        { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, validate }
       );
       const text = upstream.ok ? await readTextCapped(upstream, MAX_PLAYLIST_BYTES) : '';
       return { ok: upstream.ok, status: upstream.status, text, finalUrl: upstream.url || url };
@@ -85,7 +91,7 @@ const hlsProxyController = async (c: Context) => {
 
   let parsed: URL;
   try {
-    parsed = assertAllowedStreamUrl(target);
+    parsed = await validateStreamTarget(target);
   } catch (error) {
     throw new validationError(error instanceof StreamUrlError ? error.message : 'url not allowed');
   }
@@ -108,7 +114,7 @@ const hlsProxyController = async (c: Context) => {
   const looksLikePlaylist = /\.m3u8(\?|$)/i.test(parsed.pathname);
 
   if (looksLikePlaylist) {
-    const upstream = await fetchPlaylistCoalesced(parsed.href, fetchHeaders);
+    const upstream = await fetchPlaylistCoalesced(parsed.href, fetchHeaders, validateStreamTarget);
     if (!upstream.ok) return c.text(`Upstream ${upstream.status}`, 502);
     const rewritten = rewritePlaylist(
       upstream.text,
@@ -133,7 +139,7 @@ const hlsProxyController = async (c: Context) => {
     upstream = await fetchStreamWithRedirects(
       parsed.href,
       { headers: fetchHeaders },
-      { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS }
+      { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, validate: validateStreamTarget }
     );
   } catch (error) {
     const message =

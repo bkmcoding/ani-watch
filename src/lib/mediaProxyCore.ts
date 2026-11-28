@@ -305,6 +305,42 @@ export function assertAllowedStreamUrl(rawUrl: string): URL {
   );
 }
 
+/** Resolver that returns every address a hostname points at. */
+export type StreamHostResolver = (hostname: string) => Promise<readonly string[]>;
+
+/**
+ * Validate a stream URL and reject it when the hostname resolves to any
+ * private or reserved address.
+ *
+ * `assertAllowedStreamUrl` only inspects literals, so a public name that
+ * resolves to 10.x or 127.x would pass. Callers supply the resolver because
+ * this module must stay runtime-agnostic: Node deployments can use DNS, while
+ * the Cloudflare Worker has no DNS API and relies on the platform refusing
+ * private destinations.
+ */
+export async function assertAllowedStreamUrlResolved(
+  rawUrl: string,
+  resolveHost: StreamHostResolver
+): Promise<URL> {
+  const parsed = assertAllowedStreamUrl(rawUrl);
+
+  let addresses: readonly string[];
+  try {
+    addresses = await resolveHost(parsed.hostname);
+  } catch {
+    throw new StreamUrlError('url host did not resolve');
+  }
+  if (!addresses.length) throw new StreamUrlError('url host did not resolve');
+
+  // Reuse the literal guard on every answer so private ranges and their
+  // IPv4-mapped/hex forms are rejected however the name was written.
+  if (addresses.some(address => !isAllowedStreamHost(address))) {
+    throw new StreamUrlError('url host resolves to a private or reserved address');
+  }
+
+  return parsed;
+}
+
 /** Validate a poster URL: absolute, http(s), and on the shared CDN allowlist. */
 export function assertAllowedPosterUrl(rawUrl: string): URL {
   return assertAllowedUrl(
@@ -334,7 +370,7 @@ interface StreamFetchOptions {
    * hop. Used by the poster/subtitle proxies, whose allowlist is narrower than
    * the general stream blocklist.
    */
-  validate?: (rawUrl: string) => URL;
+  validate?: (rawUrl: string) => URL | Promise<URL>;
 }
 
 async function discardBody(response: Response): Promise<void> {
@@ -417,7 +453,7 @@ export async function fetchStreamWithRedirects(
   const validate = options.validate ?? assertAllowedStreamUrl;
   const signal = AbortSignal.timeout(timeoutMs);
 
-  let current = validate(url).href;
+  let current = (await validate(url)).href;
 
   for (let hop = 0; ; hop++) {
     const response = await fetch(current, {
@@ -437,7 +473,7 @@ export async function fetchStreamWithRedirects(
     if (hop >= MAX_STREAM_REDIRECTS) throw new StreamUrlError('too many redirects');
 
     // Resolve relative/protocol-relative Locations, then re-check scheme + host.
-    current = validate(new URL(location, current).href).href;
+    current = (await validate(new URL(location, current).href)).href;
   }
 }
 

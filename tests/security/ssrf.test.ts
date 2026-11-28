@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   assertAllowedStreamUrl,
+  assertAllowedStreamUrlResolved,
   isAllowedCdnHost,
   isAllowedStreamHost,
   refererForStreamUrl,
@@ -135,6 +136,47 @@ describe('SSRF Protection & Host Validation', () => {
       expect(isAllowedStreamHost('streaming.zokoanime.video')).toBe(true);
       expect(isAllowedStreamHost('cdn.broforgotsave.online')).toBe(true);
       expect(isAllowedStreamHost('video-cdn.bunnycdn.ru')).toBe(true);
+    });
+  });
+
+  describe('assertAllowedStreamUrlResolved', () => {
+    it('rejects a hostname whose DNS answer is private', async () => {
+      await expect(
+        assertAllowedStreamUrlResolved('https://internal.example.com/stream.m3u8', async () => [
+          '10.0.0.5',
+        ])
+      ).rejects.toThrow(/private or reserved/);
+    });
+
+    it('rejects a hostname when any DNS answer is private', async () => {
+      await expect(
+        assertAllowedStreamUrlResolved('https://mixed.example.com/stream.m3u8', async () => [
+          '93.184.216.34',
+          '127.0.0.1',
+        ])
+      ).rejects.toThrow(/private or reserved/);
+    });
+
+    it('rejects IPv4-mapped IPv6 answers', async () => {
+      await expect(
+        assertAllowedStreamUrlResolved('https://mapped.example.com/stream.m3u8', async () => [
+          '::ffff:7f00:1',
+        ])
+      ).rejects.toThrow(/private or reserved/);
+    });
+
+    it('rejects a hostname with no DNS answers', async () => {
+      await expect(
+        assertAllowedStreamUrlResolved('https://empty.example.com/stream.m3u8', async () => [])
+      ).rejects.toThrow(/did not resolve/);
+    });
+
+    it('accepts a hostname that resolves only to public addresses', async () => {
+      const url = await assertAllowedStreamUrlResolved(
+        'https://cdn.example.com/stream.m3u8',
+        async () => ['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946']
+      );
+      expect(url.hostname).toBe('cdn.example.com');
     });
   });
 

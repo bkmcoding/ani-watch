@@ -2131,6 +2131,20 @@ function assertAllowedStreamUrl(rawUrl) {
     isAllowedStreamHost
   );
 }
+async function assertAllowedStreamUrlResolved(rawUrl, resolveHost) {
+  const parsed = assertAllowedStreamUrl(rawUrl);
+  let addresses;
+  try {
+    addresses = await resolveHost(parsed.hostname);
+  } catch {
+    throw new StreamUrlError("url host did not resolve");
+  }
+  if (!addresses.length) throw new StreamUrlError("url host did not resolve");
+  if (addresses.some((address) => !isAllowedStreamHost(address))) {
+    throw new StreamUrlError("url host resolves to a private or reserved address");
+  }
+  return parsed;
+}
 function assertAllowedPosterUrl(rawUrl) {
   return assertAllowedUrl(
     rawUrl,
@@ -2203,7 +2217,7 @@ async function fetchStreamWithRedirects(url, init = {}, options = {}) {
   const timeoutMs = options.timeoutMs ?? STREAM_FETCH_TIMEOUT_MS;
   const validate = options.validate ?? assertAllowedStreamUrl;
   const signal = AbortSignal.timeout(timeoutMs);
-  let current = validate(url).href;
+  let current = (await validate(url)).href;
   for (let hop = 0; ; hop++) {
     const response = await fetch(current, {
       headers: init.headers,
@@ -2216,7 +2230,7 @@ async function fetchStreamWithRedirects(url, init = {}, options = {}) {
     const location = response.headers.get("location");
     if (!location) throw new StreamUrlError("redirect missing location");
     if (hop >= MAX_STREAM_REDIRECTS) throw new StreamUrlError("too many redirects");
-    current = validate(new URL(location, current).href).href;
+    current = (await validate(new URL(location, current).href)).href;
   }
 }
 function isSubtitleUrl(url) {
@@ -2862,16 +2876,24 @@ var sourcesController = async (c) => {
 };
 var sources_default = sourcesController;
 
+// src/lib/hostResolver.ts
+import { lookup } from "node:dns/promises";
+async function resolveHostAddresses(hostname) {
+  const answers = await lookup(hostname, { all: true, verbatim: true });
+  return answers.map((answer) => answer.address);
+}
+
 // src/handlers/media/hlsProxy.ts
 var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) Gecko/20100101 Firefox/122.0";
 var inFlightPlaylists = /* @__PURE__ */ new Map();
+var validateStreamTarget = (rawUrl) => assertAllowedStreamUrlResolved(rawUrl, resolveHostAddresses);
 function readFailure(c, error) {
   if (error instanceof StreamResponseTooLargeError) {
     return c.text("Upstream response too large", 502);
   }
   return c.text("Upstream response unavailable", 502);
 }
-async function fetchPlaylistCoalesced(url, headers) {
+async function fetchPlaylistCoalesced(url, headers, validate) {
   const existing = inFlightPlaylists.get(url);
   if (existing) return existing;
   const promise = (async () => {
@@ -2879,7 +2901,7 @@ async function fetchPlaylistCoalesced(url, headers) {
       const upstream = await fetchStreamWithRedirects(
         url,
         { headers },
-        { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS }
+        { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, validate }
       );
       const text = upstream.ok ? await readTextCapped(upstream, MAX_PLAYLIST_BYTES) : "";
       return { ok: upstream.ok, status: upstream.status, text, finalUrl: upstream.url || url };
@@ -2900,7 +2922,7 @@ var hlsProxyController = async (c) => {
   if (!target) throw new validationError("url is required");
   let parsed;
   try {
-    parsed = assertAllowedStreamUrl(target);
+    parsed = await validateStreamTarget(target);
   } catch (error) {
     throw new validationError(error instanceof StreamUrlError ? error.message : "url not allowed");
   }
@@ -2917,7 +2939,7 @@ var hlsProxyController = async (c) => {
   const vttBase = vttProxyBase(origin);
   const looksLikePlaylist = /\.m3u8(\?|$)/i.test(parsed.pathname);
   if (looksLikePlaylist) {
-    const upstream2 = await fetchPlaylistCoalesced(parsed.href, fetchHeaders);
+    const upstream2 = await fetchPlaylistCoalesced(parsed.href, fetchHeaders, validateStreamTarget);
     if (!upstream2.ok) return c.text(`Upstream ${upstream2.status}`, 502);
     const rewritten = rewritePlaylist(
       upstream2.text,
@@ -2940,7 +2962,7 @@ var hlsProxyController = async (c) => {
     upstream = await fetchStreamWithRedirects(
       parsed.href,
       { headers: fetchHeaders },
-      { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS }
+      { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, validate: validateStreamTarget }
     );
   } catch (error) {
     const message = error instanceof StreamUrlError ? "Upstream redirect not allowed" : "Upstream fetch failed";
