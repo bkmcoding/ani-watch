@@ -19,44 +19,90 @@ var fail = (c, message = "internal server error", statusCode = 500, details = nu
 // src/middleware/rateLimit.ts
 var windowMs = 60 * 1e3;
 var defaultMax = 150;
-var store = /* @__PURE__ */ new Map();
-setInterval(
-  () => {
-    const now = Date.now();
-    for (const [key, record] of store.entries()) {
-      if (record.resetTime < now) {
-        store.delete(key);
-      }
+var DEFAULT_MAX_TRACKED_CLIENTS = 1e4;
+var RateLimitStore = class {
+  records = /* @__PURE__ */ new Map();
+  maxEntries;
+  constructor(maxEntries = DEFAULT_MAX_TRACKED_CLIENTS) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
+  size() {
+    return this.records.size;
+  }
+  has(key) {
+    return this.records.has(key);
+  }
+  clear() {
+    this.records.clear();
+  }
+  /** Drop windows that have already reset. */
+  sweep(now = Date.now()) {
+    for (const [key, record] of this.records) {
+      if (record.resetTime <= now) this.records.delete(key);
     }
-  },
-  2 * 60 * 1e3
-).unref?.();
+  }
+  /** Count one request for `key`, starting a new window when needed. */
+  hit(key, now, winMs) {
+    let record = this.records.get(key);
+    if (!record || record.resetTime <= now) {
+      record = { count: 0, resetTime: now + winMs };
+      this.records.delete(key);
+      this.records.set(key, record);
+    }
+    record.count += 1;
+    if (this.records.size > this.maxEntries) this.evict(now);
+    return record;
+  }
+  evict(now) {
+    this.sweep(now);
+    while (this.records.size > this.maxEntries) {
+      const oldest = this.records.keys().next();
+      if (oldest.done) return;
+      this.records.delete(oldest.value);
+    }
+  }
+};
+var store = new RateLimitStore();
+setInterval(() => store.sweep(), 2 * 60 * 1e3).unref?.();
+function trustedIpHeader() {
+  const configured = (process.env.TRUSTED_CLIENT_IP_HEADER || "").trim().toLowerCase();
+  if (configured) {
+    return /^[a-z0-9-]{1,64}$/.test(configured) ? configured : null;
+  }
+  if (process.env.VERCEL) return "x-vercel-forwarded-for";
+  return null;
+}
+function peerAddress(bindings, request) {
+  if (typeof bindings?.requestIP === "function") {
+    try {
+      const address = bindings.requestIP(request)?.address;
+      if (address) return address;
+    } catch {
+    }
+  }
+  return bindings?.incoming?.socket?.remoteAddress ?? null;
+}
+function connectionAddress(c) {
+  const env = c.env;
+  return peerAddress(env, c.req.raw) ?? peerAddress(env?.server, c.req.raw);
+}
 function getClientIp(c) {
-  const cfIp = c.req.header("cf-connecting-ip");
-  if (cfIp) return cfIp.trim();
-  const realIp = c.req.header("x-real-ip");
-  if (realIp) return realIp.trim();
-  const forwardedFor = c.req.header("x-forwarded-for");
-  if (forwardedFor) {
-    const first = forwardedFor.split(",")[0].trim();
+  const header = trustedIpHeader();
+  if (header) {
+    const first = c.req.header(header)?.split(",")[0]?.trim();
     if (first) return first;
   }
-  return "anonymous";
+  return connectionAddress(c) ?? "anonymous";
 }
 function rateLimiter(options = {}) {
   const envLimit = Number(process.env.RATE_LIMIT_PER_MINUTE);
   const max = options.max ?? (Number.isFinite(envLimit) && envLimit > 0 ? envLimit : defaultMax);
   const winMs = options.windowMs ?? windowMs;
+  const limiterStore = options.store ?? store;
   return async function rateLimitMiddleware(c, next) {
     const ip = getClientIp(c);
     const now = Date.now();
-    let record = store.get(ip);
-    if (!record || record.resetTime < now) {
-      record = { count: 1, resetTime: now + winMs };
-      store.set(ip, record);
-    } else {
-      record.count += 1;
-    }
+    const record = limiterStore.hit(ip, now, winMs);
     const remaining = Math.max(0, max - record.count);
     const resetSeconds = Math.ceil((record.resetTime - now) / 1e3);
     c.header("X-RateLimit-Limit", String(max));

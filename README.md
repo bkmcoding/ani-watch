@@ -70,6 +70,8 @@ See [`.env.example`](.env.example):
 | `PORT` | Local port (default `5000`) |
 | `MEDIA_PROXY_ORIGIN` | Optional Worker origin for HLS/posters/subtitles |
 | `MEDIA_PROXY_SECRET` | Shared secret for the `/hls` proxy `k=` gate (posters/subtitles use the CDN allowlist instead) |
+| `RATE_LIMIT_PER_MINUTE` | Requests allowed per client per minute (default `150`) |
+| `TRUSTED_CLIENT_IP_HEADER` | Opt-in client IP header for rate limiting when a trusted proxy overwrites it (Vercel uses `x-vercel-forwarded-for` automatically; otherwise keys on the TCP peer) |
 
 ---
 
