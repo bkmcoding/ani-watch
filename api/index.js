@@ -1925,8 +1925,18 @@ var CDN_ALLOWED_DOMAINS = [
   "gogocdn.net",
   "vidcdn.pro",
   "megaplay.buzz",
-  "zokoanime.video"
+  "zokoanime.video",
+  "distantdaydreams.org",
+  "dramahot.top"
 ];
+var CDN_REJECTION_LOG_SAMPLE_RATE = 0.1;
+var MAX_LOGGED_HOSTNAME_LENGTH = 253;
+function logRejectedCdnHost(route, hostname) {
+  if (Math.random() >= CDN_REJECTION_LOG_SAMPLE_RATE) return;
+  console.warn(
+    `[media-proxy] /${route} rejected host: ${hostname.slice(0, MAX_LOGGED_HOSTNAME_LENGTH)}`
+  );
+}
 var StreamUrlError = class extends Error {
   constructor(message) {
     super(message);
@@ -2035,16 +2045,22 @@ function isAllowedStreamHost(hostname) {
   }
   return true;
 }
+function hostMatchesDomain(hostname, domain) {
+  return hostname === domain || hostname.endsWith("." + domain);
+}
 function isAllowedCdnHost(hostname) {
   if (!hostname || typeof hostname !== "string") return false;
   const host = hostname.trim().toLowerCase();
-  return CDN_ALLOWED_DOMAINS.some((domain) => host === domain || host.endsWith("." + domain));
+  return CDN_ALLOWED_DOMAINS.some((domain) => hostMatchesDomain(host, domain));
 }
+var ZOKO_REFERER_DOMAINS = ["zokoanime.video", "aniwatchtv.to", "dramahot.top"];
+var ZOKO_REFERER = "https://zokoanime.video/";
+var MEGAPLAY_REFERER = "https://megaplay.buzz/";
 function refererForStreamUrl(url) {
-  const host = new URL(url).hostname.toLowerCase();
-  return host.includes("aniwatchtv") || host.includes("zoko") ? "https://zokoanime.video/" : "https://megaplay.buzz/";
+  const host = new URL(url).hostname;
+  return ZOKO_REFERER_DOMAINS.some((domain) => hostMatchesDomain(host, domain)) ? ZOKO_REFERER : MEGAPLAY_REFERER;
 }
-function assertAllowedUrl(rawUrl, protocols, schemeMessage, hostAllowed) {
+function assertAllowedUrl(rawUrl, protocols, schemeMessage, hostAllowed, rejectedCdnRoute) {
   let parsed;
   try {
     parsed = new URL(rawUrl);
@@ -2055,6 +2071,7 @@ function assertAllowedUrl(rawUrl, protocols, schemeMessage, hostAllowed) {
     throw new StreamUrlError(schemeMessage);
   }
   if (!hostAllowed(parsed.hostname)) {
+    if (rejectedCdnRoute) logRejectedCdnHost(rejectedCdnRoute, parsed.hostname);
     throw new StreamUrlError("url host not allowed");
   }
   return parsed;
@@ -2072,7 +2089,8 @@ function assertAllowedPosterUrl(rawUrl) {
     rawUrl,
     ["https:", "http:"],
     "only http(s) URLs are allowed",
-    isAllowedCdnHost
+    isAllowedCdnHost,
+    "poster"
   );
 }
 function assertAllowedSubtitleUrl(rawUrl) {
@@ -2080,7 +2098,8 @@ function assertAllowedSubtitleUrl(rawUrl) {
     rawUrl,
     ["https:"],
     "only https:// subtitle URLs are allowed",
-    isAllowedCdnHost
+    isAllowedCdnHost,
+    "vtt"
   );
 }
 async function discardBody(response) {
@@ -3070,7 +3089,7 @@ var vttProxyController = async (c) => {
   } catch {
     throw new validationError("only https:// subtitle URLs on permitted hosts are allowed");
   }
-  const referer = parsed.hostname.includes("aniwatchtv") || parsed.hostname.includes("zoko") ? "https://zokoanime.video/" : "https://megaplay.buzz/";
+  const referer = refererForStreamUrl(parsed.href);
   let upstream;
   try {
     upstream = await fetchStreamWithRedirects(

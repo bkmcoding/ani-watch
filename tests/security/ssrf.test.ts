@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { isAllowedCdnHost, isAllowedStreamHost } from '../../src/lib/mediaProxyCore';
+import {
+  isAllowedCdnHost,
+  isAllowedStreamHost,
+  refererForStreamUrl,
+} from '../../src/lib/mediaProxyCore';
 
 describe('SSRF Protection & Host Validation', () => {
   describe('isAllowedStreamHost', () => {
@@ -115,6 +119,23 @@ describe('SSRF Protection & Host Validation', () => {
       expect(isAllowedCdnHost('images.wsrv.nl')).toBe(true);
       expect(isAllowedCdnHost('weserv.nl')).toBe(true);
       expect(isAllowedCdnHost('hianime.lu')).toBe(true);
+      expect(isAllowedCdnHost('nilic.distantdaydreams.org')).toBe(true);
+      expect(isAllowedCdnHost('hls.dramahot.top')).toBe(true);
+    });
+
+    it('selects the Referer the CDN host expects', () => {
+      expect(refererForStreamUrl('https://hls.dramahot.top/subs/en.vtt')).toBe(
+        'https://zokoanime.video/'
+      );
+      expect(refererForStreamUrl('https://cdn.zokoanime.video/stream.m3u8')).toBe(
+        'https://zokoanime.video/'
+      );
+      expect(refererForStreamUrl('https://nilic.distantdaydreams.org/en.vtt')).toBe(
+        'https://megaplay.buzz/'
+      );
+      expect(refererForStreamUrl('https://dramahot.top.attacker.com/en.vtt')).toBe(
+        'https://megaplay.buzz/'
+      );
     });
 
     it('rejects substring domain spoofing attacks', () => {
@@ -122,6 +143,9 @@ describe('SSRF Protection & Host Validation', () => {
       expect(isAllowedCdnHost('anipix.attacker.com')).toBe(false);
       expect(isAllowedCdnHost('noitatnemucod.fake.com')).toBe(false);
       expect(isAllowedCdnHost('evil-wsrv.nl.attacker.com')).toBe(false);
+      expect(isAllowedCdnHost('evildramahot.top')).toBe(false);
+      expect(isAllowedCdnHost('dramahot.top.attacker.com')).toBe(false);
+      expect(isAllowedCdnHost('evildistantdaydreams.org')).toBe(false);
       expect(isAllowedCdnHost('127.0.0.1')).toBe(false);
       expect(isAllowedCdnHost('localhost')).toBe(false);
     });

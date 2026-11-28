@@ -40,7 +40,32 @@ const CDN_ALLOWED_DOMAINS = [
   'vidcdn.pro',
   'megaplay.buzz',
   'zokoanime.video',
+  'distantdaydreams.org',
+  'dramahot.top',
 ];
+
+/** Fraction of rejected CDN hosts that produce a log line (1 in 10). */
+const CDN_REJECTION_LOG_SAMPLE_RATE = 0.1;
+/** Longest hostname worth logging (DNS names cap at 253 characters). */
+const MAX_LOGGED_HOSTNAME_LENGTH = 253;
+
+type CdnProxyRoute = 'vtt' | 'poster';
+
+/**
+ * Sample disallowed-host rejections so a missing legitimate CDN surfaces in
+ * server logs without letting a scanner turn every request into a log line.
+ *
+ * Only the parsed hostname is recorded. `URL.hostname` for an http(s) URL is
+ * already lowercase ASCII (IDNs are punycoded) and cannot contain whitespace,
+ * so truncation is the only guard the value needs. Paths and queries are never
+ * logged: they can carry signed CDN tokens.
+ */
+function logRejectedCdnHost(route: CdnProxyRoute, hostname: string): void {
+  if (Math.random() >= CDN_REJECTION_LOG_SAMPLE_RATE) return;
+  console.warn(
+    `[media-proxy] /${route} rejected host: ${hostname.slice(0, MAX_LOGGED_HOSTNAME_LENGTH)}`
+  );
+}
 
 /** Raised when a target (initial or redirect hop) fails the URL guard. */
 export class StreamUrlError extends Error {
@@ -218,26 +243,37 @@ export function isAllowedStreamHost(hostname: string): boolean {
   return true;
 }
 
+/** True when `hostname` is `domain` itself or a subdomain of it. */
+function hostMatchesDomain(hostname: string, domain: string): boolean {
+  return hostname === domain || hostname.endsWith('.' + domain);
+}
+
 /** True when the host is on the shared poster/subtitle CDN allowlist. */
 export function isAllowedCdnHost(hostname: string): boolean {
   if (!hostname || typeof hostname !== 'string') return false;
   const host = hostname.trim().toLowerCase();
-  return CDN_ALLOWED_DOMAINS.some(domain => host === domain || host.endsWith('.' + domain));
+  return CDN_ALLOWED_DOMAINS.some(domain => hostMatchesDomain(host, domain));
 }
 
-/** Upstream Referer the CDN expects when we proxy a playlist/segment. */
+/** CDN domains that want the Zoko player origin as Referer; the rest get MegaPlay. */
+const ZOKO_REFERER_DOMAINS = ['zokoanime.video', 'aniwatchtv.to', 'dramahot.top'];
+const ZOKO_REFERER = 'https://zokoanime.video/';
+const MEGAPLAY_REFERER = 'https://megaplay.buzz/';
+
+/** Upstream Referer the CDN expects when we proxy a playlist/subtitle. */
 export function refererForStreamUrl(url: string): string {
-  const host = new URL(url).hostname.toLowerCase();
-  return host.includes('aniwatchtv') || host.includes('zoko')
-    ? 'https://zokoanime.video/'
-    : 'https://megaplay.buzz/';
+  const host = new URL(url).hostname;
+  return ZOKO_REFERER_DOMAINS.some(domain => hostMatchesDomain(host, domain))
+    ? ZOKO_REFERER
+    : MEGAPLAY_REFERER;
 }
 
 function assertAllowedUrl(
   rawUrl: string,
   protocols: readonly string[],
   schemeMessage: string,
-  hostAllowed: (hostname: string) => boolean
+  hostAllowed: (hostname: string) => boolean,
+  rejectedCdnRoute?: CdnProxyRoute
 ): URL {
   let parsed: URL;
   try {
@@ -249,6 +285,7 @@ function assertAllowedUrl(
     throw new StreamUrlError(schemeMessage);
   }
   if (!hostAllowed(parsed.hostname)) {
+    if (rejectedCdnRoute) logRejectedCdnHost(rejectedCdnRoute, parsed.hostname);
     throw new StreamUrlError('url host not allowed');
   }
   return parsed;
@@ -270,7 +307,8 @@ export function assertAllowedPosterUrl(rawUrl: string): URL {
     rawUrl,
     ['https:', 'http:'],
     'only http(s) URLs are allowed',
-    isAllowedCdnHost
+    isAllowedCdnHost,
+    'poster'
   );
 }
 
@@ -280,7 +318,8 @@ export function assertAllowedSubtitleUrl(rawUrl: string): URL {
     rawUrl,
     ['https:'],
     'only https:// subtitle URLs are allowed',
-    isAllowedCdnHost
+    isAllowedCdnHost,
+    'vtt'
   );
 }
 
