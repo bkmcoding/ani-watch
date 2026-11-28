@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as megaModule from '../../src/services/megaplay';
 import * as zokoModule from '../../src/services/zoko';
+import * as gogoModule from '../../src/services/gogoanime';
 import { resolveCategory } from '../../src/services/episodeSources';
 import { scrapeCache } from '../../src/lib/ttlCache';
 
@@ -81,12 +82,15 @@ describe('Provider Auto-Failover (MegaPlay <-> Zoko)', () => {
   });
 
   it('does not cache null when all providers fail', async () => {
-    vi.spyOn(megaModule, 'resolveMegaPlaySources').mockRejectedValueOnce(
+    // Reject every provider in the fallback chain (hd-1, hd-2, zoko, gogo) so
+    // the test never depends on real network/DNS timing.
+    vi.spyOn(megaModule, 'resolveMegaPlaySources').mockRejectedValue(
       new Error('MegaPlay network error')
     );
     vi.spyOn(zokoModule, 'resolveZokoSources').mockRejectedValueOnce(
       new Error('Zoko network error')
     );
+    vi.spyOn(gogoModule, 'resolveGogoSources').mockRejectedValue(new Error('Gogo network error'));
 
     const epId = 'test-ep-fail-nocache';
     const res = await resolveCategory(mockServers, 'sub', 'hd-1', epId);
