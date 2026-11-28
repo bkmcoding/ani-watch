@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import app from '../../src/app';
+import { requestOrigin } from '../../src/lib/streamUrls';
 
 describe('OWASP API Input Validation & Path Traversal Protections', () => {
   beforeEach(() => {
@@ -30,14 +31,16 @@ describe('OWASP API Input Validation & Path Traversal Protections', () => {
     expect(body.message).toContain('Invalid category parameter');
   });
 
-  it('sanitizes Host header with path or query tampering in requestOrigin fallback', async () => {
-    const res = await app.request('/api/v2/hianime/watch/play?animeEpisodeId=one-piece-1::1', {
-      headers: {
-        'x-forwarded-host': 'evil.com/attacker',
+  it('sanitizes Host header with path or query tampering in requestOrigin fallback', () => {
+    // Direct unit check: the real route would need an upstream resolve, and a
+    // failed resolve returns no Location, letting the assertion pass vacuously.
+    const c = {
+      req: {
+        url: 'http://localhost/api/v2/hianime/watch/play?animeEpisodeId=one-piece-1::1',
+        header: (name: string) => (name === 'x-forwarded-host' ? 'evil.com/attacker' : undefined),
       },
-    });
-    // Should safely fallback to request host and not redirect to evil.com/attacker
-    const location = res.headers.get('location') || '';
-    expect(location).not.toContain('evil.com/attacker');
+    } as unknown as Parameters<typeof requestOrigin>[0];
+
+    expect(requestOrigin(c)).toBe('http://localhost');
   });
 });

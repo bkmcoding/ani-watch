@@ -2285,6 +2285,10 @@ function stripPngWrapper(buf) {
 }
 
 // src/lib/streamUrls.ts
+function isLoopbackHostname(hostname) {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
 function requestOrigin(c) {
   const envUrl = process.env.SITE_URL || process.env.APP_URL;
   if (envUrl) {
@@ -2293,16 +2297,17 @@ function requestOrigin(c) {
     } catch {
     }
   }
-  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
-    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
-  }
+  const platformHost = (process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  if (platformHost) return `https://${platformHost}`;
   const url = new URL(c.req.url);
+  if (!isLoopbackHostname(url.hostname)) {
+    throw new AppError("SITE_URL must be set for non-loopback hosts", 500);
+  }
   const xfProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim();
   const rawHost = (c.req.header("x-forwarded-host") || c.req.header("host") || url.host).split(",")[0]?.trim();
   const host = /^[a-zA-Z0-9.\-_]+(:\d+)?$/.test(rawHost) ? rawHost : url.host;
   let proto = xfProto || url.protocol.replace(":", "") || "https";
-  const local = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
-  if (!local && proto === "http") proto = "https";
+  if (!isLoopbackHostname(host.replace(/:\d+$/, "")) && proto === "http") proto = "https";
   return `${proto}://${host}`;
 }
 function mediaProxyOrigin() {
