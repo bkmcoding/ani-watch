@@ -2069,6 +2069,7 @@ function isBlockedIpv6(hextets) {
 function isAllowedStreamHost(hostname) {
   if (!hostname || typeof hostname !== "string") return false;
   let host = hostname.trim().toLowerCase();
+  if (host.endsWith(".")) host = host.slice(0, -1);
   if (host.startsWith("[") && host.endsWith("]")) {
     host = host.slice(1, -1);
   }

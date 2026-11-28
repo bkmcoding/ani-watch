@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  assertAllowedStreamUrl,
   isAllowedCdnHost,
   isAllowedStreamHost,
   refererForStreamUrl,
@@ -57,6 +58,33 @@ describe('SSRF Protection & Host Validation', () => {
       expect(isAllowedStreamHost('127.0.0.1.nip.io')).toBe(false);
       expect(isAllowedStreamHost('spoof.sslip.io')).toBe(false);
       expect(isAllowedStreamHost('app.localtest.me')).toBe(false);
+    });
+
+    it('blocks trailing-dot FQDN forms of internal and rebinding hosts', () => {
+      // A trailing dot is a valid FQDN and resolves identically, so it must not
+      // skip the suffix/IP checks (e.g. 127.0.0.1.sslip.io resolves to loopback).
+      expect(isAllowedStreamHost('127.0.0.1.sslip.io.')).toBe(false);
+      expect(isAllowedStreamHost('10.0.0.1.nip.io.')).toBe(false);
+      expect(isAllowedStreamHost('foo.local.')).toBe(false);
+      expect(isAllowedStreamHost('localhost.')).toBe(false);
+      expect(isAllowedStreamHost('127.0.0.1.')).toBe(false);
+      expect(isAllowedStreamHost('169.254.169.254.')).toBe(false);
+      expect(isAllowedStreamHost('metadata.google.internal.')).toBe(false);
+      expect(isAllowedStreamHost('x.localtest.me.')).toBe(false);
+      // Normalization must not over-block a legitimate public CDN.
+      expect(isAllowedStreamHost('megaplay.buzz.')).toBe(true);
+    });
+
+    it('rejects parsed trailing-dot FQDNs through the /hls guard', () => {
+      const targets = [
+        'https://127.0.0.1.sslip.io./stream.m3u8',
+        'https://10.0.0.1.nip.io./stream.m3u8',
+        'https://foo.local./stream.m3u8',
+        'https://localhost./stream.m3u8',
+      ];
+      for (const url of targets) {
+        expect(() => assertAllowedStreamUrl(url)).toThrow(/host not allowed/);
+      }
     });
 
     it('blocks IPv6 loopback, unspecified, and private ranges', () => {

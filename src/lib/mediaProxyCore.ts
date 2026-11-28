@@ -197,6 +197,10 @@ function isBlockedIpv6(hextets: number[]): boolean {
 export function isAllowedStreamHost(hostname: string): boolean {
   if (!hostname || typeof hostname !== 'string') return false;
   let host = hostname.trim().toLowerCase();
+  // A single trailing dot marks a fully-qualified name, and DNS resolves
+  // `sslip.io.` exactly like `sslip.io`. Strip it before the suffix and
+  // literal-IP checks, or `127.0.0.1.sslip.io.` slips past the rebinding block.
+  if (host.endsWith('.')) host = host.slice(0, -1);
   if (host.startsWith('[') && host.endsWith(']')) {
     host = host.slice(1, -1);
   }
