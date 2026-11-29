@@ -6,11 +6,18 @@ import {
   MAX_HLS_SEGMENT_BYTES,
   readBodyCapped,
   StreamResponseTooLargeError,
+  type StreamRequestInit,
 } from '../../src/lib/mediaProxyCore';
 
 // Keep proxy tests offline: every test hostname resolves to a public address.
 vi.mock('../../src/lib/hostResolver', () => ({
   resolveHostAddresses: vi.fn(async () => ['93.184.216.34']),
+}));
+
+// The /hls path pins connections to the validated address; keep it on the
+// stubbed global fetch so these tests stay offline.
+vi.mock('../../src/lib/pinnedFetch', () => ({
+  fetchFromAddress: vi.fn((url: string, init: StreamRequestInit) => globalThis.fetch(url, init)),
 }));
 
 afterEach(() => {

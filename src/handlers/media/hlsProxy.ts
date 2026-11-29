@@ -1,7 +1,6 @@
 import { Context } from 'hono';
 import { validationError } from '../../lib/errors';
 import {
-  assertAllowedStreamUrlResolved,
   fetchStreamWithRedirects,
   HLS_UPSTREAM_TIMEOUT_MS,
   MAX_HLS_SEGMENT_BYTES,
@@ -10,12 +9,16 @@ import {
   readBodyCapped,
   readTextCapped,
   refererForStreamUrl,
+  resolveAllowedStreamTarget,
   rewritePlaylist,
   StreamResponseTooLargeError,
   StreamUrlError,
   stripPngWrapper,
+  type ResolvedStreamTarget,
+  type StreamFetchOptions,
 } from '../../lib/mediaProxyCore';
 import { resolveHostAddresses } from '../../lib/hostResolver';
+import { fetchFromAddress } from '../../lib/pinnedFetch';
 import {
   hlsProxyBase,
   mediaProxyAuthOk,
@@ -40,9 +43,9 @@ interface PlaylistResult {
 
 const inFlightPlaylists = new Map<string, Promise<PlaylistResult>>();
 
-/** Stream guard that also rejects hostnames resolving to private addresses. */
+/** Stream guard that resolves the host and returns the address to connect to. */
 const validateStreamTarget = (rawUrl: string) =>
-  assertAllowedStreamUrlResolved(rawUrl, resolveHostAddresses);
+  resolveAllowedStreamTarget(rawUrl, resolveHostAddresses);
 
 /** Map a capped-body read failure to a gateway error. */
 function readFailure(c: Context, error: unknown): Response {
@@ -55,7 +58,7 @@ function readFailure(c: Context, error: unknown): Response {
 export async function fetchPlaylistCoalesced(
   url: string,
   headers: Record<string, string>,
-  validate?: (rawUrl: string) => URL | Promise<URL>
+  options: StreamFetchOptions = {}
 ): Promise<PlaylistResult> {
   const existing = inFlightPlaylists.get(url);
   if (existing) return existing;
@@ -66,7 +69,7 @@ export async function fetchPlaylistCoalesced(
       const upstream = await fetchStreamWithRedirects(
         url,
         { headers },
-        { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, validate }
+        { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, ...options }
       );
       const text = upstream.ok ? await readTextCapped(upstream, MAX_PLAYLIST_BYTES) : '';
       return { ok: upstream.ok, status: upstream.status, text, finalUrl: upstream.url || url };
@@ -89,12 +92,13 @@ const hlsProxyController = async (c: Context) => {
   const target = c.req.query('url');
   if (!target) throw new validationError('url is required');
 
-  let parsed: URL;
+  let initialTarget: ResolvedStreamTarget;
   try {
-    parsed = await validateStreamTarget(target);
+    initialTarget = await validateStreamTarget(target);
   } catch (error) {
     throw new validationError(error instanceof StreamUrlError ? error.message : 'url not allowed');
   }
+  const parsed = initialTarget.url;
 
   const referer = refererForStreamUrl(parsed.href);
   const originHeader = new URL(referer).origin;
@@ -106,6 +110,15 @@ const hlsProxyController = async (c: Context) => {
     Accept: '*/*',
   };
 
+  // The initial target is resolved once; redirect hops get their own vetted
+  // address, and every connection is pinned to it instead of re-resolving.
+  const streamOptions: StreamFetchOptions = {
+    timeoutMs: HLS_UPSTREAM_TIMEOUT_MS,
+    resolve: validateStreamTarget,
+    transport: fetchFromAddress,
+    initialTarget,
+  };
+
   const origin = requestOrigin(c);
   const proxyBase = hlsProxyBase(origin);
   const vttBase = vttProxyBase(origin);
@@ -114,7 +127,7 @@ const hlsProxyController = async (c: Context) => {
   const looksLikePlaylist = /\.m3u8(\?|$)/i.test(parsed.pathname);
 
   if (looksLikePlaylist) {
-    const upstream = await fetchPlaylistCoalesced(parsed.href, fetchHeaders, validateStreamTarget);
+    const upstream = await fetchPlaylistCoalesced(parsed.href, fetchHeaders, streamOptions);
     if (!upstream.ok) return c.text(`Upstream ${upstream.status}`, 502);
     const rewritten = rewritePlaylist(
       upstream.text,
@@ -139,7 +152,7 @@ const hlsProxyController = async (c: Context) => {
     upstream = await fetchStreamWithRedirects(
       parsed.href,
       { headers: fetchHeaders },
-      { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, validate: validateStreamTarget }
+      streamOptions
     );
   } catch (error) {
     const message =

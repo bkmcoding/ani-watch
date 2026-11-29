@@ -2131,11 +2131,11 @@ function assertAllowedStreamUrl(rawUrl) {
     isAllowedStreamHost
   );
 }
-async function assertAllowedStreamUrlResolved(rawUrl, resolveHost) {
-  const parsed = assertAllowedStreamUrl(rawUrl);
+async function resolveAllowedStreamTarget(rawUrl, resolveHost) {
+  const url = assertAllowedStreamUrl(rawUrl);
   let addresses;
   try {
-    addresses = await resolveHost(parsed.hostname);
+    addresses = await resolveHost(url.hostname);
   } catch {
     throw new StreamUrlError("url host did not resolve");
   }
@@ -2143,7 +2143,7 @@ async function assertAllowedStreamUrlResolved(rawUrl, resolveHost) {
   if (addresses.some((address) => !isAllowedStreamHost(address))) {
     throw new StreamUrlError("url host resolves to a private or reserved address");
   }
-  return parsed;
+  return { url, address: addresses[0] };
 }
 function assertAllowedPosterUrl(rawUrl) {
   return assertAllowedUrl(
@@ -2217,20 +2217,35 @@ async function fetchStreamWithRedirects(url, init = {}, options = {}) {
   const timeoutMs = options.timeoutMs ?? STREAM_FETCH_TIMEOUT_MS;
   const validate = options.validate ?? assertAllowedStreamUrl;
   const signal = AbortSignal.timeout(timeoutMs);
-  let current = (await validate(url)).href;
+  if (options.resolve && !options.transport) {
+    throw new StreamUrlError("pinned stream resolution requires a transport");
+  }
+  const nextTarget = async (href, initial) => {
+    if (!options.resolve) return { href: (await validate(href)).href };
+    const target = initial && initial.url.href === href ? initial : await options.resolve(href);
+    return { href: target.url.href, address: target.address };
+  };
+  let current = await nextTarget(url, options.initialTarget);
   for (let hop = 0; ; hop++) {
-    const response = await fetch(current, {
+    const requestInit = {
       headers: init.headers,
       redirect: "manual",
       signal
-    });
+    };
+    let response;
+    if (current.address) {
+      response = await options.transport(current.href, requestInit, current.address);
+      if (!response.url) Object.defineProperty(response, "url", { value: current.href });
+    } else {
+      response = await fetch(current.href, requestInit);
+    }
     const isRedirect = response.status >= 300 && response.status < 400;
     if (!isRedirect) return response;
     await discardBody(response);
     const location = response.headers.get("location");
     if (!location) throw new StreamUrlError("redirect missing location");
     if (hop >= MAX_STREAM_REDIRECTS) throw new StreamUrlError("too many redirects");
-    current = (await validate(new URL(location, current).href)).href;
+    current = await nextTarget(new URL(location, current.href).href);
   }
 }
 function isSubtitleUrl(url) {
@@ -2888,17 +2903,68 @@ async function resolveHostAddresses(hostname) {
   return answers.map((answer) => answer.address);
 }
 
+// src/lib/pinnedFetch.ts
+import { request as httpsRequest } from "node:https";
+import { Readable } from "node:stream";
+async function fetchFromAddress(url, init, address) {
+  const target = new URL(url);
+  const family = address.includes(":") ? 6 : 4;
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      target,
+      {
+        method: init.method ?? "GET",
+        headers: {
+          ...init.headers ?? {},
+          "accept-encoding": "identity"
+        },
+        signal: init.signal ?? void 0,
+        lookup: (_hostname, lookupOptions, callback) => {
+          if (lookupOptions?.all) {
+            callback(null, [{ address, family }]);
+          } else {
+            callback(null, address, family);
+          }
+        }
+      },
+      (res) => {
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (Array.isArray(value)) for (const item of value) headers.append(key, item);
+          else if (value !== void 0) headers.set(key, value);
+        }
+        const upstreamStatus = res.statusCode;
+        const status = upstreamStatus && upstreamStatus >= 200 && upstreamStatus <= 599 ? upstreamStatus : 502;
+        const nullBody = status === 204 || status === 205 || status === 304;
+        if (nullBody) res.resume();
+        try {
+          resolve(
+            new Response(nullBody ? null : Readable.toWeb(res), {
+              status,
+              headers
+            })
+          );
+        } catch (error) {
+          reject(error);
+        }
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 // src/handlers/media/hlsProxy.ts
 var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) Gecko/20100101 Firefox/122.0";
 var inFlightPlaylists = /* @__PURE__ */ new Map();
-var validateStreamTarget = (rawUrl) => assertAllowedStreamUrlResolved(rawUrl, resolveHostAddresses);
+var validateStreamTarget = (rawUrl) => resolveAllowedStreamTarget(rawUrl, resolveHostAddresses);
 function readFailure(c, error) {
   if (error instanceof StreamResponseTooLargeError) {
     return c.text("Upstream response too large", 502);
   }
   return c.text("Upstream response unavailable", 502);
 }
-async function fetchPlaylistCoalesced(url, headers, validate) {
+async function fetchPlaylistCoalesced(url, headers, options = {}) {
   const existing = inFlightPlaylists.get(url);
   if (existing) return existing;
   const promise = (async () => {
@@ -2906,7 +2972,7 @@ async function fetchPlaylistCoalesced(url, headers, validate) {
       const upstream = await fetchStreamWithRedirects(
         url,
         { headers },
-        { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, validate }
+        { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, ...options }
       );
       const text = upstream.ok ? await readTextCapped(upstream, MAX_PLAYLIST_BYTES) : "";
       return { ok: upstream.ok, status: upstream.status, text, finalUrl: upstream.url || url };
@@ -2925,12 +2991,13 @@ var hlsProxyController = async (c) => {
   }
   const target = c.req.query("url");
   if (!target) throw new validationError("url is required");
-  let parsed;
+  let initialTarget;
   try {
-    parsed = await validateStreamTarget(target);
+    initialTarget = await validateStreamTarget(target);
   } catch (error) {
     throw new validationError(error instanceof StreamUrlError ? error.message : "url not allowed");
   }
+  const parsed = initialTarget.url;
   const referer = refererForStreamUrl(parsed.href);
   const originHeader = new URL(referer).origin;
   const fetchHeaders = {
@@ -2939,12 +3006,18 @@ var hlsProxyController = async (c) => {
     Origin: originHeader,
     Accept: "*/*"
   };
+  const streamOptions = {
+    timeoutMs: HLS_UPSTREAM_TIMEOUT_MS,
+    resolve: validateStreamTarget,
+    transport: fetchFromAddress,
+    initialTarget
+  };
   const origin = requestOrigin(c);
   const proxyBase = hlsProxyBase(origin);
   const vttBase = vttProxyBase(origin);
   const looksLikePlaylist = /\.m3u8(\?|$)/i.test(parsed.pathname);
   if (looksLikePlaylist) {
-    const upstream2 = await fetchPlaylistCoalesced(parsed.href, fetchHeaders, validateStreamTarget);
+    const upstream2 = await fetchPlaylistCoalesced(parsed.href, fetchHeaders, streamOptions);
     if (!upstream2.ok) return c.text(`Upstream ${upstream2.status}`, 502);
     const rewritten = rewritePlaylist(
       upstream2.text,
@@ -2967,7 +3040,7 @@ var hlsProxyController = async (c) => {
     upstream = await fetchStreamWithRedirects(
       parsed.href,
       { headers: fetchHeaders },
-      { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, validate: validateStreamTarget }
+      streamOptions
     );
   } catch (error) {
     const message = error instanceof StreamUrlError ? "Upstream redirect not allowed" : "Upstream fetch failed";

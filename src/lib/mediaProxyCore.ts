@@ -308,25 +308,30 @@ export function assertAllowedStreamUrl(rawUrl: string): URL {
 /** Resolver that returns every address a hostname points at. */
 export type StreamHostResolver = (hostname: string) => Promise<readonly string[]>;
 
+/** A validated stream URL plus the exact address the fetch must connect to. */
+export type ResolvedStreamTarget = { url: URL; address: string };
+
 /**
- * Validate a stream URL and reject it when the hostname resolves to any
- * private or reserved address.
+ * Resolve a stream URL to one approved address.
  *
  * `assertAllowedStreamUrl` only inspects literals, so a public name that
- * resolves to 10.x or 127.x would pass. Callers supply the resolver because
- * this module must stay runtime-agnostic: Node deployments can use DNS, while
- * the Cloudflare Worker has no DNS API and relies on the platform refusing
- * private destinations.
+ * resolves to 10.x or 127.x would pass. Every answer is checked with the same
+ * literal guard, then the first approved address is returned so callers can
+ * pin the connection to it instead of letting fetch resolve the name again
+ * (which would reopen a DNS-rebinding window).
+ *
+ * Node deployments supply the resolver; the Cloudflare Worker has no DNS API
+ * and relies on the platform refusing private destinations.
  */
-export async function assertAllowedStreamUrlResolved(
+export async function resolveAllowedStreamTarget(
   rawUrl: string,
   resolveHost: StreamHostResolver
-): Promise<URL> {
-  const parsed = assertAllowedStreamUrl(rawUrl);
+): Promise<ResolvedStreamTarget> {
+  const url = assertAllowedStreamUrl(rawUrl);
 
   let addresses: readonly string[];
   try {
-    addresses = await resolveHost(parsed.hostname);
+    addresses = await resolveHost(url.hostname);
   } catch {
     throw new StreamUrlError('url host did not resolve');
   }
@@ -338,7 +343,7 @@ export async function assertAllowedStreamUrlResolved(
     throw new StreamUrlError('url host resolves to a private or reserved address');
   }
 
-  return parsed;
+  return { url, address: addresses[0] };
 }
 
 /** Validate a poster URL: absolute, http(s), and on the shared CDN allowlist. */
@@ -363,7 +368,22 @@ export function assertAllowedSubtitleUrl(rawUrl: string): URL {
   );
 }
 
-interface StreamFetchOptions {
+/** Minimal request options handed to stream transports. */
+export interface StreamRequestInit {
+  headers?: Record<string, string>;
+  method?: string;
+  redirect?: 'manual';
+  signal?: AbortSignal;
+}
+
+/** Fetch a URL by connecting to an already-approved address. */
+export type PinnedStreamFetch = (
+  url: string,
+  init: StreamRequestInit,
+  address: string
+) => Promise<Response>;
+
+export interface StreamFetchOptions {
   timeoutMs?: number;
   /**
    * Replaces the default stream guard for the initial URL and every redirect
@@ -371,6 +391,12 @@ interface StreamFetchOptions {
    * the general stream blocklist.
    */
   validate?: (rawUrl: string) => URL | Promise<URL>;
+  /** Resolve a URL to a vetted address; applied to every redirect hop. */
+  resolve?: (rawUrl: string) => Promise<ResolvedStreamTarget>;
+  /** Transport used with `resolve`; must connect to `address` without re-resolving. */
+  transport?: PinnedStreamFetch;
+  /** Already-resolved initial target, so it is not resolved twice. */
+  initialTarget?: ResolvedStreamTarget;
 }
 
 async function discardBody(response: Response): Promise<void> {
@@ -453,14 +479,36 @@ export async function fetchStreamWithRedirects(
   const validate = options.validate ?? assertAllowedStreamUrl;
   const signal = AbortSignal.timeout(timeoutMs);
 
-  let current = (await validate(url)).href;
+  if (options.resolve && !options.transport) {
+    throw new StreamUrlError('pinned stream resolution requires a transport');
+  }
+
+  const nextTarget = async (
+    href: string,
+    initial?: ResolvedStreamTarget
+  ): Promise<{ href: string; address?: string }> => {
+    if (!options.resolve) return { href: (await validate(href)).href };
+    const target = initial && initial.url.href === href ? initial : await options.resolve(href);
+    return { href: target.url.href, address: target.address };
+  };
+
+  let current = await nextTarget(url, options.initialTarget);
 
   for (let hop = 0; ; hop++) {
-    const response = await fetch(current, {
+    const requestInit: StreamRequestInit = {
       headers: init.headers,
       redirect: 'manual',
       signal,
-    });
+    };
+    let response: Response;
+    if (current.address) {
+      response = await options.transport!(current.href, requestInit, current.address);
+      // fetch attaches the requested URL to its Response; the pinned transport
+      // does not, and playlist rewriting resolves relative entries against it.
+      if (!response.url) Object.defineProperty(response, 'url', { value: current.href });
+    } else {
+      response = await fetch(current.href, requestInit);
+    }
 
     const isRedirect = response.status >= 300 && response.status < 400;
     if (!isRedirect) return response;
@@ -473,7 +521,7 @@ export async function fetchStreamWithRedirects(
     if (hop >= MAX_STREAM_REDIRECTS) throw new StreamUrlError('too many redirects');
 
     // Resolve relative/protocol-relative Locations, then re-check scheme + host.
-    current = (await validate(new URL(location, current).href)).href;
+    current = await nextTarget(new URL(location, current.href).href);
   }
 }
 
