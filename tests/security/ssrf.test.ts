@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { isAllowedCdnHost, isAllowedStreamHost } from '../../src/lib/mediaProxyCore';
+import {
+  assertAllowedStreamUrl,
+  resolveAllowedStreamTarget,
+  isAllowedCdnHost,
+  isAllowedStreamHost,
+  refererForStreamUrl,
+} from '../../src/lib/mediaProxyCore';
 
 describe('SSRF Protection & Host Validation', () => {
   describe('isAllowedStreamHost', () => {
@@ -55,6 +61,33 @@ describe('SSRF Protection & Host Validation', () => {
       expect(isAllowedStreamHost('app.localtest.me')).toBe(false);
     });
 
+    it('blocks trailing-dot FQDN forms of internal and rebinding hosts', () => {
+      // A trailing dot is a valid FQDN and resolves identically, so it must not
+      // skip the suffix/IP checks (e.g. 127.0.0.1.sslip.io resolves to loopback).
+      expect(isAllowedStreamHost('127.0.0.1.sslip.io.')).toBe(false);
+      expect(isAllowedStreamHost('10.0.0.1.nip.io.')).toBe(false);
+      expect(isAllowedStreamHost('foo.local.')).toBe(false);
+      expect(isAllowedStreamHost('localhost.')).toBe(false);
+      expect(isAllowedStreamHost('127.0.0.1.')).toBe(false);
+      expect(isAllowedStreamHost('169.254.169.254.')).toBe(false);
+      expect(isAllowedStreamHost('metadata.google.internal.')).toBe(false);
+      expect(isAllowedStreamHost('x.localtest.me.')).toBe(false);
+      // Normalization must not over-block a legitimate public CDN.
+      expect(isAllowedStreamHost('megaplay.buzz.')).toBe(true);
+    });
+
+    it('rejects parsed trailing-dot FQDNs through the /hls guard', () => {
+      const targets = [
+        'https://127.0.0.1.sslip.io./stream.m3u8',
+        'https://10.0.0.1.nip.io./stream.m3u8',
+        'https://foo.local./stream.m3u8',
+        'https://localhost./stream.m3u8',
+      ];
+      for (const url of targets) {
+        expect(() => assertAllowedStreamUrl(url)).toThrow(/host not allowed/);
+      }
+    });
+
     it('blocks IPv6 loopback, unspecified, and private ranges', () => {
       expect(isAllowedStreamHost('::1')).toBe(false);
       expect(isAllowedStreamHost('[::1]')).toBe(false);
@@ -106,6 +139,48 @@ describe('SSRF Protection & Host Validation', () => {
     });
   });
 
+  describe('resolveAllowedStreamTarget', () => {
+    it('rejects a hostname whose DNS answer is private', async () => {
+      await expect(
+        resolveAllowedStreamTarget('https://internal.example.com/stream.m3u8', async () => [
+          '10.0.0.5',
+        ])
+      ).rejects.toThrow(/private or reserved/);
+    });
+
+    it('rejects a hostname when any DNS answer is private', async () => {
+      await expect(
+        resolveAllowedStreamTarget('https://mixed.example.com/stream.m3u8', async () => [
+          '93.184.216.34',
+          '127.0.0.1',
+        ])
+      ).rejects.toThrow(/private or reserved/);
+    });
+
+    it('rejects IPv4-mapped IPv6 answers', async () => {
+      await expect(
+        resolveAllowedStreamTarget('https://mapped.example.com/stream.m3u8', async () => [
+          '::ffff:7f00:1',
+        ])
+      ).rejects.toThrow(/private or reserved/);
+    });
+
+    it('rejects a hostname with no DNS answers', async () => {
+      await expect(
+        resolveAllowedStreamTarget('https://empty.example.com/stream.m3u8', async () => [])
+      ).rejects.toThrow(/did not resolve/);
+    });
+
+    it('accepts a hostname that resolves only to public addresses', async () => {
+      const target = await resolveAllowedStreamTarget(
+        'https://cdn.example.com/stream.m3u8',
+        async () => ['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946']
+      );
+      expect(target.url.hostname).toBe('cdn.example.com');
+      expect(target.address).toBe('93.184.216.34');
+    });
+  });
+
   describe('isAllowedCdnHost', () => {
     it('allows legitimate poster CDNs and subdomains', () => {
       expect(isAllowedCdnHost('anipixcdn.co')).toBe(true);
@@ -115,6 +190,23 @@ describe('SSRF Protection & Host Validation', () => {
       expect(isAllowedCdnHost('images.wsrv.nl')).toBe(true);
       expect(isAllowedCdnHost('weserv.nl')).toBe(true);
       expect(isAllowedCdnHost('hianime.lu')).toBe(true);
+      expect(isAllowedCdnHost('nilic.distantdaydreams.org')).toBe(true);
+      expect(isAllowedCdnHost('hls.dramahot.top')).toBe(true);
+    });
+
+    it('selects the Referer the CDN host expects', () => {
+      expect(refererForStreamUrl('https://hls.dramahot.top/subs/en.vtt')).toBe(
+        'https://zokoanime.video/'
+      );
+      expect(refererForStreamUrl('https://cdn.zokoanime.video/stream.m3u8')).toBe(
+        'https://zokoanime.video/'
+      );
+      expect(refererForStreamUrl('https://nilic.distantdaydreams.org/en.vtt')).toBe(
+        'https://megaplay.buzz/'
+      );
+      expect(refererForStreamUrl('https://dramahot.top.attacker.com/en.vtt')).toBe(
+        'https://megaplay.buzz/'
+      );
     });
 
     it('rejects substring domain spoofing attacks', () => {
@@ -122,6 +214,9 @@ describe('SSRF Protection & Host Validation', () => {
       expect(isAllowedCdnHost('anipix.attacker.com')).toBe(false);
       expect(isAllowedCdnHost('noitatnemucod.fake.com')).toBe(false);
       expect(isAllowedCdnHost('evil-wsrv.nl.attacker.com')).toBe(false);
+      expect(isAllowedCdnHost('evildramahot.top')).toBe(false);
+      expect(isAllowedCdnHost('dramahot.top.attacker.com')).toBe(false);
+      expect(isAllowedCdnHost('evildistantdaydreams.org')).toBe(false);
       expect(isAllowedCdnHost('127.0.0.1')).toBe(false);
       expect(isAllowedCdnHost('localhost')).toBe(false);
     });

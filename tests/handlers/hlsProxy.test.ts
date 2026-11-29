@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import app from '../../src/app';
 import { fetchPlaylistCoalesced } from '../../src/handlers/media/hlsProxy';
 import { isSubtitleUrl, rewritePlaylist } from '../../src/lib/mediaProxyCore';
+
+// Resolve every hostname to loopback so /hls must reject it before fetching.
+vi.mock('../../src/lib/hostResolver', () => ({
+  resolveHostAddresses: vi.fn(async () => ['127.0.0.1']),
+}));
 
 describe('hlsProxy Media Rewriting & Parity', () => {
   it('correctly identifies subtitle URLs', () => {
@@ -82,6 +88,25 @@ describe('hlsProxy Media Rewriting & Parity', () => {
     expect(rewritten).toContain(
       'https://media.aniwatch.me/hls?url=https%3A%2F%2Fcdn.example.com%2Fvideo%2Fsegment-002.ts'
     );
+  });
+
+  it('rejects an /hls target whose hostname resolves to a private address', async () => {
+    const originalSecret = process.env.MEDIA_PROXY_SECRET;
+    delete process.env.MEDIA_PROXY_SECRET;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    try {
+      const target = encodeURIComponent('https://internal.example.com/stream.m3u8');
+      const res = await app.request(`/api/v2/hianime/hls?url=${target}`);
+
+      expect(res.status).toBe(400);
+      expect(await res.text()).toContain('private or reserved');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.MEDIA_PROXY_SECRET;
+      else process.env.MEDIA_PROXY_SECRET = originalSecret;
+    }
   });
 
   it('coalesces concurrent requests for the same playlist into a single upstream fetch', async () => {

@@ -1,21 +1,53 @@
 import { Context } from 'hono';
+import { AppError } from './errors';
 import { buildProxyUrl } from './mediaProxyCore';
 
-/** Public site origin (honours proxy headers; forces https on non-local hosts). */
+/** True for loopback development hosts: `localhost`, `*.localhost`, 127/8, `::1`. */
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  return (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '[::1]' ||
+    /^127(?:\.\d{1,3}){3}$/.test(host)
+  );
+}
+
+/**
+ * Public site origin (honours proxy headers; forces https on non-local hosts).
+ *
+ * For any non-loopback request the origin must come from configuration or the
+ * hosting platform, never from inbound headers: `Host` and `X-Forwarded-Host`
+ * are caller-controlled, and this value ends up in player/proxy URLs, cache
+ * keys and `/watch/play` redirects. Set `SITE_URL` (or `APP_URL`); Vercel
+ * supplies its own host. With none of those, non-loopback requests fail closed.
+ * Only loopback development falls back to request headers.
+ */
 export function requestOrigin(c: Context): string {
   const envUrl = process.env.SITE_URL || process.env.APP_URL;
   if (envUrl) {
     try {
       return new URL(envUrl).origin;
     } catch {
-      // ignore invalid URL
+      // Invalid configured URL: treat as unset and fall through.
     }
   }
-  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
-    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
-  }
+
+  // Platform-provided hostnames are set by Vercel, not by the caller.
+  const platformHost = (process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '');
+  if (platformHost) return `https://${platformHost}`;
 
   const url = new URL(c.req.url);
+
+  // Only loopback development may fall back to inbound headers. Any other
+  // host must be configured: Host and X-Forwarded-Host are caller-controlled,
+  // and NODE_ENV is not a reliable signal (a self-host may start without it).
+  if (!isLoopbackHostname(url.hostname)) {
+    throw new AppError('SITE_URL must be set for non-loopback hosts', 500);
+  }
   const xfProto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim();
   const rawHost = (c.req.header('x-forwarded-host') || c.req.header('host') || url.host)
     .split(',')[0]
@@ -24,8 +56,7 @@ export function requestOrigin(c: Context): string {
   // Validate hostname format to prevent header injection or request smuggling
   const host = /^[a-zA-Z0-9.\-_]+(:\d+)?$/.test(rawHost) ? rawHost : url.host;
   let proto = xfProto || url.protocol.replace(':', '') || 'https';
-  const local = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
-  if (!local && proto === 'http') proto = 'https';
+  if (!isLoopbackHostname(host.replace(/:\d+$/, '')) && proto === 'http') proto = 'https';
   return `${proto}://${host}`;
 }
 

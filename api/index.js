@@ -19,44 +19,90 @@ var fail = (c, message = "internal server error", statusCode = 500, details = nu
 // src/middleware/rateLimit.ts
 var windowMs = 60 * 1e3;
 var defaultMax = 150;
-var store = /* @__PURE__ */ new Map();
-setInterval(
-  () => {
-    const now = Date.now();
-    for (const [key, record] of store.entries()) {
-      if (record.resetTime < now) {
-        store.delete(key);
-      }
+var DEFAULT_MAX_TRACKED_CLIENTS = 1e4;
+var RateLimitStore = class {
+  records = /* @__PURE__ */ new Map();
+  maxEntries;
+  constructor(maxEntries = DEFAULT_MAX_TRACKED_CLIENTS) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
+  size() {
+    return this.records.size;
+  }
+  has(key) {
+    return this.records.has(key);
+  }
+  clear() {
+    this.records.clear();
+  }
+  /** Drop windows that have already reset. */
+  sweep(now = Date.now()) {
+    for (const [key, record] of this.records) {
+      if (record.resetTime <= now) this.records.delete(key);
     }
-  },
-  2 * 60 * 1e3
-).unref?.();
+  }
+  /** Count one request for `key`, starting a new window when needed. */
+  hit(key, now, winMs) {
+    let record = this.records.get(key);
+    if (!record || record.resetTime <= now) {
+      record = { count: 0, resetTime: now + winMs };
+      this.records.delete(key);
+      this.records.set(key, record);
+    }
+    record.count += 1;
+    if (this.records.size > this.maxEntries) this.evict(now);
+    return record;
+  }
+  evict(now) {
+    this.sweep(now);
+    while (this.records.size > this.maxEntries) {
+      const oldest = this.records.keys().next();
+      if (oldest.done) return;
+      this.records.delete(oldest.value);
+    }
+  }
+};
+var store = new RateLimitStore();
+setInterval(() => store.sweep(), 2 * 60 * 1e3).unref?.();
+function trustedIpHeader() {
+  const configured = (process.env.TRUSTED_CLIENT_IP_HEADER || "").trim().toLowerCase();
+  if (configured) {
+    return /^[a-z0-9-]{1,64}$/.test(configured) ? configured : null;
+  }
+  if (process.env.VERCEL) return "x-vercel-forwarded-for";
+  return null;
+}
+function peerAddress(bindings, request) {
+  if (typeof bindings?.requestIP === "function") {
+    try {
+      const address = bindings.requestIP(request)?.address;
+      if (address) return address;
+    } catch {
+    }
+  }
+  return bindings?.incoming?.socket?.remoteAddress ?? null;
+}
+function connectionAddress(c) {
+  const env = c.env;
+  return peerAddress(env, c.req.raw) ?? peerAddress(env?.server, c.req.raw);
+}
 function getClientIp(c) {
-  const cfIp = c.req.header("cf-connecting-ip");
-  if (cfIp) return cfIp.trim();
-  const realIp = c.req.header("x-real-ip");
-  if (realIp) return realIp.trim();
-  const forwardedFor = c.req.header("x-forwarded-for");
-  if (forwardedFor) {
-    const first = forwardedFor.split(",")[0].trim();
+  const header = trustedIpHeader();
+  if (header) {
+    const first = c.req.header(header)?.split(",")[0]?.trim();
     if (first) return first;
   }
-  return "anonymous";
+  return connectionAddress(c) ?? "anonymous";
 }
 function rateLimiter(options = {}) {
   const envLimit = Number(process.env.RATE_LIMIT_PER_MINUTE);
   const max = options.max ?? (Number.isFinite(envLimit) && envLimit > 0 ? envLimit : defaultMax);
   const winMs = options.windowMs ?? windowMs;
+  const limiterStore = options.store ?? store;
   return async function rateLimitMiddleware(c, next) {
     const ip = getClientIp(c);
     const now = Date.now();
-    let record = store.get(ip);
-    if (!record || record.resetTime < now) {
-      record = { count: 1, resetTime: now + winMs };
-      store.set(ip, record);
-    } else {
-      record.count += 1;
-    }
+    const record = limiterStore.hit(ip, now, winMs);
     const remaining = Math.max(0, max - record.count);
     const resetSeconds = Math.ceil((record.resetTime - now) / 1e3);
     c.header("X-RateLimit-Limit", String(max));
@@ -1925,8 +1971,18 @@ var CDN_ALLOWED_DOMAINS = [
   "gogocdn.net",
   "vidcdn.pro",
   "megaplay.buzz",
-  "zokoanime.video"
+  "zokoanime.video",
+  "distantdaydreams.org",
+  "dramahot.top"
 ];
+var CDN_REJECTION_LOG_SAMPLE_RATE = 0.1;
+var MAX_LOGGED_HOSTNAME_LENGTH = 253;
+function logRejectedCdnHost(route, hostname) {
+  if (Math.random() >= CDN_REJECTION_LOG_SAMPLE_RATE) return;
+  console.warn(
+    `[media-proxy] /${route} rejected host: ${hostname.slice(0, MAX_LOGGED_HOSTNAME_LENGTH)}`
+  );
+}
 var StreamUrlError = class extends Error {
   constructor(message) {
     super(message);
@@ -2013,6 +2069,7 @@ function isBlockedIpv6(hextets) {
 function isAllowedStreamHost(hostname) {
   if (!hostname || typeof hostname !== "string") return false;
   let host = hostname.trim().toLowerCase();
+  if (host.endsWith(".")) host = host.slice(0, -1);
   if (host.startsWith("[") && host.endsWith("]")) {
     host = host.slice(1, -1);
   }
@@ -2035,16 +2092,22 @@ function isAllowedStreamHost(hostname) {
   }
   return true;
 }
+function hostMatchesDomain(hostname, domain) {
+  return hostname === domain || hostname.endsWith("." + domain);
+}
 function isAllowedCdnHost(hostname) {
   if (!hostname || typeof hostname !== "string") return false;
   const host = hostname.trim().toLowerCase();
-  return CDN_ALLOWED_DOMAINS.some((domain) => host === domain || host.endsWith("." + domain));
+  return CDN_ALLOWED_DOMAINS.some((domain) => hostMatchesDomain(host, domain));
 }
+var ZOKO_REFERER_DOMAINS = ["zokoanime.video", "aniwatchtv.to", "dramahot.top"];
+var ZOKO_REFERER = "https://zokoanime.video/";
+var MEGAPLAY_REFERER = "https://megaplay.buzz/";
 function refererForStreamUrl(url) {
-  const host = new URL(url).hostname.toLowerCase();
-  return host.includes("aniwatchtv") || host.includes("zoko") ? "https://zokoanime.video/" : "https://megaplay.buzz/";
+  const host = new URL(url).hostname;
+  return ZOKO_REFERER_DOMAINS.some((domain) => hostMatchesDomain(host, domain)) ? ZOKO_REFERER : MEGAPLAY_REFERER;
 }
-function assertAllowedUrl(rawUrl, protocols, schemeMessage, hostAllowed) {
+function assertAllowedUrl(rawUrl, protocols, schemeMessage, hostAllowed, rejectedCdnRoute) {
   let parsed;
   try {
     parsed = new URL(rawUrl);
@@ -2055,6 +2118,7 @@ function assertAllowedUrl(rawUrl, protocols, schemeMessage, hostAllowed) {
     throw new StreamUrlError(schemeMessage);
   }
   if (!hostAllowed(parsed.hostname)) {
+    if (rejectedCdnRoute) logRejectedCdnHost(rejectedCdnRoute, parsed.hostname);
     throw new StreamUrlError("url host not allowed");
   }
   return parsed;
@@ -2067,12 +2131,27 @@ function assertAllowedStreamUrl(rawUrl) {
     isAllowedStreamHost
   );
 }
+async function resolveAllowedStreamTarget(rawUrl, resolveHost) {
+  const url = assertAllowedStreamUrl(rawUrl);
+  let addresses;
+  try {
+    addresses = await resolveHost(url.hostname);
+  } catch {
+    throw new StreamUrlError("url host did not resolve");
+  }
+  if (!addresses.length) throw new StreamUrlError("url host did not resolve");
+  if (addresses.some((address) => !isAllowedStreamHost(address))) {
+    throw new StreamUrlError("url host resolves to a private or reserved address");
+  }
+  return { url, address: addresses[0] };
+}
 function assertAllowedPosterUrl(rawUrl) {
   return assertAllowedUrl(
     rawUrl,
     ["https:", "http:"],
     "only http(s) URLs are allowed",
-    isAllowedCdnHost
+    isAllowedCdnHost,
+    "poster"
   );
 }
 function assertAllowedSubtitleUrl(rawUrl) {
@@ -2080,7 +2159,8 @@ function assertAllowedSubtitleUrl(rawUrl) {
     rawUrl,
     ["https:"],
     "only https:// subtitle URLs are allowed",
-    isAllowedCdnHost
+    isAllowedCdnHost,
+    "vtt"
   );
 }
 async function discardBody(response) {
@@ -2137,20 +2217,35 @@ async function fetchStreamWithRedirects(url, init = {}, options = {}) {
   const timeoutMs = options.timeoutMs ?? STREAM_FETCH_TIMEOUT_MS;
   const validate = options.validate ?? assertAllowedStreamUrl;
   const signal = AbortSignal.timeout(timeoutMs);
-  let current = validate(url).href;
+  if (options.resolve && !options.transport) {
+    throw new StreamUrlError("pinned stream resolution requires a transport");
+  }
+  const nextTarget = async (href, initial) => {
+    if (!options.resolve) return { href: (await validate(href)).href };
+    const target = initial && initial.url.href === href ? initial : await options.resolve(href);
+    return { href: target.url.href, address: target.address };
+  };
+  let current = await nextTarget(url, options.initialTarget);
   for (let hop = 0; ; hop++) {
-    const response = await fetch(current, {
+    const requestInit = {
       headers: init.headers,
       redirect: "manual",
       signal
-    });
+    };
+    let response;
+    if (current.address) {
+      response = await options.transport(current.href, requestInit, current.address);
+      if (!response.url) Object.defineProperty(response, "url", { value: current.href });
+    } else {
+      response = await fetch(current.href, requestInit);
+    }
     const isRedirect = response.status >= 300 && response.status < 400;
     if (!isRedirect) return response;
     await discardBody(response);
     const location = response.headers.get("location");
     if (!location) throw new StreamUrlError("redirect missing location");
     if (hop >= MAX_STREAM_REDIRECTS) throw new StreamUrlError("too many redirects");
-    current = validate(new URL(location, current).href).href;
+    current = await nextTarget(new URL(location, current.href).href);
   }
 }
 function isSubtitleUrl(url) {
@@ -2205,6 +2300,10 @@ function stripPngWrapper(buf) {
 }
 
 // src/lib/streamUrls.ts
+function isLoopbackHostname(hostname) {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
 function requestOrigin(c) {
   const envUrl = process.env.SITE_URL || process.env.APP_URL;
   if (envUrl) {
@@ -2213,16 +2312,17 @@ function requestOrigin(c) {
     } catch {
     }
   }
-  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
-    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
-  }
+  const platformHost = (process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  if (platformHost) return `https://${platformHost}`;
   const url = new URL(c.req.url);
+  if (!isLoopbackHostname(url.hostname)) {
+    throw new AppError("SITE_URL must be set for non-loopback hosts", 500);
+  }
   const xfProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim();
   const rawHost = (c.req.header("x-forwarded-host") || c.req.header("host") || url.host).split(",")[0]?.trim();
   const host = /^[a-zA-Z0-9.\-_]+(:\d+)?$/.test(rawHost) ? rawHost : url.host;
   let proto = xfProto || url.protocol.replace(":", "") || "https";
-  const local = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
-  if (!local && proto === "http") proto = "https";
+  if (!isLoopbackHostname(host.replace(/:\d+$/, "")) && proto === "http") proto = "https";
   return `${proto}://${host}`;
 }
 function mediaProxyOrigin() {
@@ -2796,16 +2896,75 @@ var sourcesController = async (c) => {
 };
 var sources_default = sourcesController;
 
+// src/lib/hostResolver.ts
+import { lookup } from "node:dns/promises";
+async function resolveHostAddresses(hostname) {
+  const answers = await lookup(hostname, { all: true, verbatim: true });
+  return answers.map((answer) => answer.address);
+}
+
+// src/lib/pinnedFetch.ts
+import { request as httpsRequest } from "node:https";
+import { Readable } from "node:stream";
+async function fetchFromAddress(url, init, address) {
+  const target = new URL(url);
+  const family = address.includes(":") ? 6 : 4;
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      target,
+      {
+        method: init.method ?? "GET",
+        headers: {
+          ...init.headers ?? {},
+          "accept-encoding": "identity"
+        },
+        signal: init.signal ?? void 0,
+        lookup: (_hostname, lookupOptions, callback) => {
+          if (lookupOptions?.all) {
+            callback(null, [{ address, family }]);
+          } else {
+            callback(null, address, family);
+          }
+        }
+      },
+      (res) => {
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (Array.isArray(value)) for (const item of value) headers.append(key, item);
+          else if (value !== void 0) headers.set(key, value);
+        }
+        const upstreamStatus = res.statusCode;
+        const status = upstreamStatus && upstreamStatus >= 200 && upstreamStatus <= 599 ? upstreamStatus : 502;
+        const nullBody = status === 204 || status === 205 || status === 304;
+        if (nullBody) res.resume();
+        try {
+          resolve(
+            new Response(nullBody ? null : Readable.toWeb(res), {
+              status,
+              headers
+            })
+          );
+        } catch (error) {
+          reject(error);
+        }
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 // src/handlers/media/hlsProxy.ts
 var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) Gecko/20100101 Firefox/122.0";
 var inFlightPlaylists = /* @__PURE__ */ new Map();
+var validateStreamTarget = (rawUrl) => resolveAllowedStreamTarget(rawUrl, resolveHostAddresses);
 function readFailure(c, error) {
   if (error instanceof StreamResponseTooLargeError) {
     return c.text("Upstream response too large", 502);
   }
   return c.text("Upstream response unavailable", 502);
 }
-async function fetchPlaylistCoalesced(url, headers) {
+async function fetchPlaylistCoalesced(url, headers, options = {}) {
   const existing = inFlightPlaylists.get(url);
   if (existing) return existing;
   const promise = (async () => {
@@ -2813,7 +2972,7 @@ async function fetchPlaylistCoalesced(url, headers) {
       const upstream = await fetchStreamWithRedirects(
         url,
         { headers },
-        { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS }
+        { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS, ...options }
       );
       const text = upstream.ok ? await readTextCapped(upstream, MAX_PLAYLIST_BYTES) : "";
       return { ok: upstream.ok, status: upstream.status, text, finalUrl: upstream.url || url };
@@ -2832,12 +2991,13 @@ var hlsProxyController = async (c) => {
   }
   const target = c.req.query("url");
   if (!target) throw new validationError("url is required");
-  let parsed;
+  let initialTarget;
   try {
-    parsed = assertAllowedStreamUrl(target);
+    initialTarget = await validateStreamTarget(target);
   } catch (error) {
     throw new validationError(error instanceof StreamUrlError ? error.message : "url not allowed");
   }
+  const parsed = initialTarget.url;
   const referer = refererForStreamUrl(parsed.href);
   const originHeader = new URL(referer).origin;
   const fetchHeaders = {
@@ -2846,12 +3006,18 @@ var hlsProxyController = async (c) => {
     Origin: originHeader,
     Accept: "*/*"
   };
+  const streamOptions = {
+    timeoutMs: HLS_UPSTREAM_TIMEOUT_MS,
+    resolve: validateStreamTarget,
+    transport: fetchFromAddress,
+    initialTarget
+  };
   const origin = requestOrigin(c);
   const proxyBase = hlsProxyBase(origin);
   const vttBase = vttProxyBase(origin);
   const looksLikePlaylist = /\.m3u8(\?|$)/i.test(parsed.pathname);
   if (looksLikePlaylist) {
-    const upstream2 = await fetchPlaylistCoalesced(parsed.href, fetchHeaders);
+    const upstream2 = await fetchPlaylistCoalesced(parsed.href, fetchHeaders, streamOptions);
     if (!upstream2.ok) return c.text(`Upstream ${upstream2.status}`, 502);
     const rewritten = rewritePlaylist(
       upstream2.text,
@@ -2874,7 +3040,7 @@ var hlsProxyController = async (c) => {
     upstream = await fetchStreamWithRedirects(
       parsed.href,
       { headers: fetchHeaders },
-      { timeoutMs: HLS_UPSTREAM_TIMEOUT_MS }
+      streamOptions
     );
   } catch (error) {
     const message = error instanceof StreamUrlError ? "Upstream redirect not allowed" : "Upstream fetch failed";
@@ -3070,7 +3236,7 @@ var vttProxyController = async (c) => {
   } catch {
     throw new validationError("only https:// subtitle URLs on permitted hosts are allowed");
   }
-  const referer = parsed.hostname.includes("aniwatchtv") || parsed.hostname.includes("zoko") ? "https://zokoanime.video/" : "https://megaplay.buzz/";
+  const referer = refererForStreamUrl(parsed.href);
   let upstream;
   try {
     upstream = await fetchStreamWithRedirects(

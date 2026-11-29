@@ -5,6 +5,7 @@ import {
   fetchStreamWithRedirects,
   MAX_SUBTITLE_BYTES,
   readTextCapped,
+  refererForStreamUrl,
   STREAM_FETCH_TIMEOUT_MS,
   StreamResponseTooLargeError,
   StreamUrlError,
@@ -37,13 +38,8 @@ const vttProxyController = async (c: Context) => {
     throw new validationError('only https:// subtitle URLs on permitted hosts are allowed');
   }
 
-  // CDN hosts (broforgotsave.online, etc.) enforce hotlink protection —
-  // they return 403 without a trusted Referer.  MegaPlay CDNs expect the
-  // embed origin; Zoko CDNs expect the Zoko player origin.
-  const referer =
-    parsed.hostname.includes('aniwatchtv') || parsed.hostname.includes('zoko')
-      ? 'https://zokoanime.video/'
-      : 'https://megaplay.buzz/';
+  // CDN hosts enforce hotlink protection and 403 without a trusted Referer.
+  const referer = refererForStreamUrl(parsed.href);
 
   let upstream: Response;
   try {
